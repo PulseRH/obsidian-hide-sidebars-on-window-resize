@@ -6,9 +6,11 @@ const test = require("node:test");
 const vm = require("node:vm");
 /* eslint-enable @typescript-eslint/no-require-imports -- Keep the exception limited to Node test imports. */
 
-async function fixture(settings = {}, width = 2200) {
+// Load the production bundle with small dock and event doubles so npm test
+// exercises the same resize and cleanup paths without a running Obsidian vault.
+async function fixture(settings = {}, width = 2200, local = new Map(), defer = false) {
     const cleanups = [];
-    const writes = [];
+    let ready;
     const events = new Map();
     class Plugin {
         register(fn) {
@@ -20,9 +22,6 @@ async function fixture(settings = {}, width = 2200) {
         addSettingTab() {}
         async loadData() {
             return settings;
-        }
-        async saveData(data) {
-            writes.push(structuredClone(data));
         }
     }
     const win = { innerWidth: width };
@@ -43,12 +42,14 @@ async function fixture(settings = {}, width = 2200) {
         leftSplit: sidebar(),
         rightSplit: sidebar(),
         onLayoutReady(fn) {
-            fn();
+            if (defer) ready = fn;
+            else fn();
         },
         on(name, fn) {
             events.set(name, fn);
             return () => events.delete(name);
         },
+        // Deliver synchronously to catch resize loops and reapplication on unload.
         requestResize() {
             events.get("resize")?.();
         },
@@ -62,13 +63,23 @@ async function fixture(settings = {}, width = 2200) {
     vm.runInNewContext(fs.readFileSync(path.join(__dirname, "../main.js"), "utf8"), context);
     const PluginClass = context.module.exports.default ?? context.module.exports;
     const plugin = new PluginClass();
-    plugin.app = { workspace, plugins: { getPlugin: () => null } };
+    plugin.manifest = { id: "test" };
+    plugin.app = {
+        workspace,
+        loadLocalStorage: (key) => local.get(key) ?? null,
+        saveLocalStorage(key, value) {
+            if (value === null) local.delete(key);
+            else local.set(key, value);
+        },
+        plugins: { getPlugin: () => null },
+    };
     await plugin.onload();
     return {
         plugin,
         workspace,
         events,
-        writes,
+        local,
+        ready,
         resize(value) {
             win.innerWidth = value;
             plugin.refreshSidebars();
@@ -86,14 +97,14 @@ test("width control is opt-in and restores the original width at its breakpoint"
     f.plugin.settings.resizeLeftSidebar = true;
     f.resize(1800);
     assert.equal(f.workspace.leftSplit.size, 400);
-    assert.equal(f.writes.at(-1).leftWidthBeforeOverride, 548);
-    const count = f.writes.length;
+    assert.equal(f.local.get("test:left-width"), 548);
+    f.plugin.settings.narrowLeftSidebarWidth = 350;
     f.resize(1799);
     f.resize(1800);
-    assert.equal(f.writes.length, count);
+    assert.equal(f.workspace.leftSplit.size, 350);
     f.resize(2000);
     assert.equal(f.workspace.leftSplit.size, 548);
-    assert.equal(f.plugin.settings.leftWidthBeforeOverride, null);
+    assert.equal(f.local.size, 0);
 });
 
 test("sidebar hiding remains independent and collapsed sidebars stay collapsed", async () => {
@@ -122,19 +133,55 @@ test("disabling or unloading restores width and unregisters resize handlers", as
     assert.equal(f.events.size, 0);
 });
 
-test("saved original width is recovered after restart and invalid settings are rejected", async () => {
-    const f = await fixture({ resizeLeftSidebar: true, leftWidthBeforeOverride: 620 });
-    assert.equal(f.workspace.leftSplit.size, 620);
-    const invalid = await fixture(
-        {
-            resizeLeftSidebar: true,
-            narrowLeftSidebarWidth: -10,
-            leftResizeBelow: 0,
-            leftWidthBeforeOverride: -1,
-        },
-        1800,
-    );
-    assert.equal(invalid.workspace.leftSplit.size, 400);
-    invalid.resize(2200);
-    assert.equal(invalid.workspace.leftSplit.size, 548);
+test("each side restores its own width even when automatic hiding is off", async () => {
+    const f = await fixture({
+        resizeLeftSidebar: true,
+        resizeRightSidebar: true,
+        rightResizeBelow: 1700,
+        narrowRightSidebarWidth: 310,
+        manageRightSidebar: false,
+    });
+    const { leftSplit: left, rightSplit: right } = f.workspace;
+    right.size = 635;
+    f.resize(1800);
+    assert.deepEqual([left.size, right.size], [400, 635]);
+    f.resize(1000);
+    assert.equal(right.collapsed, false);
+    assert.equal(right.size, 310);
+    f.resize(1700);
+    assert.deepEqual([left.size, right.size], [400, 635]);
+    f.resize(1500);
+    f.unload();
+    assert.deepEqual([left.size, right.size], [548, 635]);
+    assert.equal(f.local.size, 0);
+});
+
+test("a restart while narrow preserves the device's original width", async () => {
+    const settings = { resizeRightSidebar: true };
+    const first = await fixture(settings, 1800);
+    const next = await fixture(settings, 1800, first.local);
+    next.resize(2200);
+    assert.equal(next.workspace.rightSplit.size, 548);
+    assert.equal(first.local.size, 0);
+});
+
+test("late layout readiness cannot re-enable a disabled plugin", async () => {
+    const f = await fixture({ resizeRightSidebar: true }, 1800, new Map(), true);
+    f.unload();
+    f.ready();
+    assert.equal(f.events.size, 0);
+    assert.equal(f.workspace.rightSplit.size, 548);
+});
+
+test("bad widths and missing dock methods leave automatic hiding usable", async () => {
+    const f = await fixture({
+        resizeLeftSidebar: true,
+        narrowLeftSidebarWidth: -1,
+        resizeRightSidebar: true,
+    });
+    delete f.workspace.rightSplit.setSize;
+    f.resize(1800);
+    assert.equal(f.workspace.leftSplit.size, 548);
+    f.resize(900);
+    assert.equal(f.workspace.rightSplit.collapsed, true);
 });

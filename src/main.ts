@@ -20,6 +20,8 @@ export default class HideSidebarsOnWindowResizePlugin extends Plugin {
     previousWidth!: number;
     leftClosedByPlugin = false;
     rightClosedByPlugin = false;
+    // onLayoutReady cannot be cancelled. Ignore a late startup callback and any
+    // resize triggered by restoring widths while the plugin is being disabled.
     private unloading = false;
 
     override async onload(): Promise<void> {
@@ -31,15 +33,19 @@ export default class HideSidebarsOnWindowResizePlugin extends Plugin {
             this.previousWidth = window.innerWidth;
             this.refreshSidebars();
 
+            // A listener left behind after disable could reapply a narrow width
+            // on the next resize, even after we restore the user's layout.
             this.registerEvent(
                 this.app.workspace.on("resize", () => {
                     this.refreshSidebars();
                 }),
             );
         });
+        // Disabling the plugin may be the last event while the window is narrow.
+        // Restore both sides now instead of waiting for another window resize.
         this.register(() => {
             this.unloading = true;
-            if (this.restoreLeftSidebarWidth()) this.app.workspace.requestResize();
+            this.updateSidebarWidths();
         });
     }
 
@@ -100,50 +106,66 @@ export default class HideSidebarsOnWindowResizePlugin extends Plugin {
         }
 
         this.previousWidth = width;
-        if (this.refreshLeftSidebarWidth(width)) this.app.workspace.requestResize();
+        // Apply widths after collapse/expand so a newly visible sidebar gets
+        // its narrow width immediately, without changing the hide thresholds.
+        this.updateSidebarWidths();
     }
 
-    private getResizableLeftSidebar(): ResizableSidebar | null {
-        const split = this.app.workspace.leftSplit as unknown as ResizableSidebar;
-        return typeof split.setSize === "function" && Number.isFinite(split.size) && split.size > 0
-            ? split
-            : null;
+    private updateSidebarWidths(): void {
+        const {
+            resizeLeftSidebar,
+            leftResizeBelow,
+            narrowLeftSidebarWidth,
+            resizeRightSidebar,
+            rightResizeBelow,
+            narrowRightSidebarWidth,
+        } = this.settings;
+        // Evaluate both sides before requesting a single layout update. setSize
+        // changes the dock's CSS width without notifying the adjacent editors.
+        const left = this.updateWidth("left", resizeLeftSidebar, leftResizeBelow, narrowLeftSidebarWidth);
+        const right = this.updateWidth(
+            "right",
+            resizeRightSidebar,
+            rightResizeBelow,
+            narrowRightSidebarWidth,
+        );
+        if (left || right) this.app.workspace.requestResize();
     }
 
-    private saveSidebarWidth(): void {
-        void this.saveData(this.settings).catch((error: unknown) => {
-            console.error("Hide Sidebars on Window Resize: failed to save sidebar width", error);
-        });
-    }
-
-    private refreshLeftSidebarWidth(width: number): boolean {
-        if (!this.settings.resizeLeftSidebar || width >= this.settings.leftResizeBelow) {
-            return this.restoreLeftSidebarWidth();
-        }
-        const split = this.getResizableLeftSidebar();
-        if (
-            !split ||
-            !Number.isFinite(this.settings.narrowLeftSidebarWidth) ||
-            this.settings.narrowLeftSidebarWidth <= 0
-        )
+    private updateWidth(side: "left" | "right", enabled: boolean, threshold: number, width: number): boolean {
+        const split = this.app.workspace[`${side}Split`] as unknown as ResizableSidebar;
+        // Leave hiding functional if Obsidian changes its internal sizing API.
+        if (typeof split.setSize !== "function" || !Number.isFinite(split.size) || split.size <= 0)
             return false;
-        if (this.settings.leftWidthBeforeOverride === null) {
-            this.settings.leftWidthBeforeOverride = split.size;
-            this.saveSidebarWidth();
-        }
-        if (split.collapsed || Math.abs(split.size - this.settings.narrowLeftSidebarWidth) < 0.5)
-            return false;
-        split.setSize(this.settings.narrowLeftSidebarWidth);
-        return true;
-    }
 
-    private restoreLeftSidebarWidth(): boolean {
-        const original = this.settings.leftWidthBeforeOverride;
-        const split = this.getResizableLeftSidebar();
-        if (!split || original === null) return false;
+        // Obsidian saves the current dock width in the workspace. Keep the
+        // original across restarts without syncing one device's layout to another.
+        const key = `${this.manifest.id}:${side}-width`;
+        const saved: unknown = this.app.loadLocalStorage(key);
+        const original = typeof saved === "number" && Number.isFinite(saved) && saved > 0 ? saved : null;
+
+        // Check dimensions here too because hand-edited settings bypass the UI.
+        const narrow =
+            !this.unloading &&
+            enabled &&
+            Number.isFinite(threshold) &&
+            window.innerWidth < threshold &&
+            Number.isFinite(width) &&
+            width > 0;
+        if (narrow) {
+            // Never open a hidden sidebar or overwrite the baseline on later resizes.
+            if (split.collapsed || split.size === width) return false;
+            if (original === null) this.app.saveLocalStorage(key, split.size);
+            split.setSize(width);
+            return true;
+        }
+
+        // Restore even a collapsed dock so the next manual expand uses its
+        // normal width. Forget it so a later drag can establish a new baseline.
+        if (original === null) return false;
+        this.app.saveLocalStorage(key, null);
+        if (split.size === original) return false;
         split.setSize(original);
-        this.settings.leftWidthBeforeOverride = null;
-        this.saveSidebarWidth();
         return true;
     }
 
@@ -155,12 +177,5 @@ export default class HideSidebarsOnWindowResizePlugin extends Plugin {
 
     async loadSettings(): Promise<void> {
         this.settings = Object.assign({}, DEFAULT_SETTINGS, await this.loadData());
-        for (const key of ["leftResizeBelow", "narrowLeftSidebarWidth"] as const) {
-            if (!Number.isFinite(this.settings[key]) || this.settings[key] <= 0)
-                this.settings[key] = DEFAULT_SETTINGS[key];
-        }
-        const previous = this.settings.leftWidthBeforeOverride;
-        if (previous !== null && (!Number.isFinite(previous) || previous <= 0))
-            this.settings.leftWidthBeforeOverride = null;
     }
 }

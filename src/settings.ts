@@ -9,10 +9,14 @@ export interface HideSidebarsOnWindowResizeSettings {
     rightMinWidth: number;
     showSidebarsBack: boolean;
     reopenManuallyCollapsedSidebars: boolean;
+    // Width and visibility have separate breakpoints so each sidebar can
+    // shrink before it hides, or shrink without ever hiding.
     resizeLeftSidebar: boolean;
     leftResizeBelow: number;
     narrowLeftSidebarWidth: number;
-    leftWidthBeforeOverride: number | null;
+    resizeRightSidebar: boolean;
+    rightResizeBelow: number;
+    narrowRightSidebarWidth: number;
 }
 
 export const DEFAULT_SETTINGS: HideSidebarsOnWindowResizeSettings = {
@@ -22,10 +26,13 @@ export const DEFAULT_SETTINGS: HideSidebarsOnWindowResizeSettings = {
     rightMinWidth: 1_100,
     showSidebarsBack: true,
     reopenManuallyCollapsedSidebars: false,
+    // Preserve existing layouts until the user opts in on each side.
     resizeLeftSidebar: false,
     leftResizeBelow: 2_000,
     narrowLeftSidebarWidth: 400,
-    leftWidthBeforeOverride: null,
+    resizeRightSidebar: false,
+    rightResizeBelow: 2_000,
+    narrowRightSidebarWidth: 400,
 };
 
 export class SettingsTab extends PluginSettingTab {
@@ -36,57 +43,59 @@ export class SettingsTab extends PluginSettingTab {
         this.plugin = plugin;
     }
 
+    // Apply edits (especially turning a width off) without requiring a resize.
     override async setControlValue(key: string, value: unknown): Promise<void> {
         await super.setControlValue(key, value);
         this.plugin.refreshSidebars();
     }
 
     override getSettingDefinitions(): SettingDefinitionItem<keyof HideSidebarsOnWindowResizeSettings>[] {
-        return [
-            {
+        // Share controls and validation so both sides use the same pixel units.
+        const widthGroup = (
+            side: "Left" | "Right",
+        ): SettingDefinitionItem<keyof HideSidebarsOnWindowResizeSettings> => {
+            const toggle = side === "Left" ? "resizeLeftSidebar" : "resizeRightSidebar";
+            const threshold = side === "Left" ? "leftResizeBelow" : "rightResizeBelow";
+            const width = side === "Left" ? "narrowLeftSidebarWidth" : "narrowRightSidebarWidth";
+            const validate = (value: number): string | undefined =>
+                Number.isFinite(value) && value > 0 ? undefined : "Enter a positive width in pixels";
+            return {
                 type: "group",
-                heading: "Left sidebar width",
+                heading: `${side} sidebar width`,
                 items: [
                     {
-                        name: "Use a custom left sidebar width in narrow windows",
-                        desc: "Restore the previous sidebar width when the window widens. This does not reopen a collapsed sidebar.",
-                        control: {
-                            type: "toggle",
-                            key: "resizeLeftSidebar",
-                            defaultValue: DEFAULT_SETTINGS.resizeLeftSidebar,
-                        },
+                        name: "Use a custom width in narrow windows",
+                        desc: "Restore the previous width when the window widens. This works independently of automatic hiding.",
+                        control: { type: "toggle", key: toggle, defaultValue: DEFAULT_SETTINGS[toggle] },
                     },
                     {
                         name: "Use custom width below window width",
-                        desc: "Window width in pixels. Set this above the sidebar-hiding threshold for an intermediate, narrower sidebar.",
+                        desc: "Window width in pixels. Set this above the hiding threshold to shrink the sidebar before hiding it.",
                         control: {
                             type: "number",
-                            key: "leftResizeBelow",
-                            defaultValue: DEFAULT_SETTINGS.leftResizeBelow,
-                            validate: (value) =>
-                                Number.isFinite(value) && value > 0
-                                    ? undefined
-                                    : "Enter a positive width in pixels",
+                            key: threshold,
+                            defaultValue: DEFAULT_SETTINGS[threshold],
+                            validate,
                         },
                     },
                     {
-                        name: "Left sidebar width in narrow windows",
-                        desc: "Sidebar width in pixels. Useful for two-pane navigators such as Notebook Navigator.",
+                        name: "Sidebar width in narrow windows",
+                        desc: "Width in pixels.",
                         control: {
                             type: "number",
-                            key: "narrowLeftSidebarWidth",
-                            defaultValue: DEFAULT_SETTINGS.narrowLeftSidebarWidth,
-                            validate: (value) =>
-                                Number.isFinite(value) && value > 0
-                                    ? undefined
-                                    : "Enter a positive width in pixels",
+                            key: width,
+                            defaultValue: DEFAULT_SETTINGS[width],
+                            validate,
                         },
                     },
                 ],
-            },
+            };
+        };
+        return [
             {
+                // Clarify that disabling automatic hiding still allows custom widths.
                 name: "Automatically manage the left sidebar",
-                desc: "Disable to leave the left sidebar unchanged when the window is resized",
+                desc: "Control automatic hiding and reopening of the left sidebar",
                 control: {
                     type: "toggle",
                     key: "manageLeftSidebar",
@@ -95,7 +104,7 @@ export class SettingsTab extends PluginSettingTab {
             },
             {
                 name: "Automatically manage the right sidebar",
-                desc: "Disable to leave the right sidebar unchanged when the window is resized",
+                desc: "Control automatic hiding and reopening of the right sidebar",
                 control: {
                     type: "toggle",
                     key: "manageRightSidebar",
@@ -138,6 +147,8 @@ export class SettingsTab extends PluginSettingTab {
                     defaultValue: DEFAULT_SETTINGS.reopenManuallyCollapsedSidebars,
                 },
             },
+            widthGroup("Left"),
+            widthGroup("Right"),
         ];
     }
 }
